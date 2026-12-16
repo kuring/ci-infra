@@ -5,17 +5,25 @@ from __future__ import annotations
 import json
 import logging
 import re
+import subprocess
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
-from distribution import RunnerAllocation
 from run import CANARY_REPO, POLL_INTERVAL_SECONDS, format_duration, run_cmd
 from workflow_generator import sanitize_job_key
+
+if TYPE_CHECKING:
+    from distribution import RunnerAllocation
 
 log = logging.getLogger("osdc-load-test")
 
 DEFAULT_TIMEOUT_MINUTES = 120
+PROGRESS_INTERVAL = 120
+PROGRESS_FETCH_TIMEOUT = 30
+STALL_INTERVAL = 600
 
 
 @dataclass
@@ -85,29 +93,74 @@ def wait_for_load_test(
         timeout_minutes,
     )
 
-    runs_logged = False
-
-    while time.time() < deadline:
+    workflow_name = f"OSDC Load Test ({branch.removeprefix('osdc-load-test-')})"
+    logged_run_ids = set()
+    progress_run_id = None
+    next_sample = next_notice = start_time
+    last_sample = None
+    while (now := time.time()) < deadline:
         runs = _get_filtered_runs(branch, pr_created_at)
         if not runs:
-            log.info("  No runs found yet, waiting...")
+            if runs is not None and now >= next_notice:
+                log.info("No runs visible after %s", format_duration(now - start_time))
+                next_notice = now + PROGRESS_INTERVAL
             time.sleep(POLL_INTERVAL_SECONDS)
             continue
 
-        if not runs_logged:
-            for r in runs:
-                log.info(
-                    "  Workflow run: https://github.com/%s/actions/runs/%s",
-                    CANARY_REPO,
-                    r["databaseId"],
-                )
-            runs_logged = True
+        # Every run can block completion, but only the latest load test gets job samples.
+        for run in runs:
+            run_id = run["databaseId"]
+            if run_id not in logged_run_ids:
+                logged_run_ids.add(run_id)
+                log.info("  Workflow run: https://github.com/%s/actions/runs/%s", CANARY_REPO, run_id)
+                next_notice = now
+
+        current = max(
+            (r for r in runs if r.get("name") == workflow_name),
+            key=lambda r: (r.get("createdAt") or "", r["databaseId"]),
+            default=None,
+        )
+        if current and current["databaseId"] != progress_run_id:
+            progress_run_id = current["databaseId"]
+            next_sample = last_progress = now
+            last_sample = None
+            most_completed = 0
+            stalled = False
+
+        can_sample = current is not None and current.get("status") != "completed"
+        if not can_sample:
+            last_sample = None
+            if now >= next_notice:
+                if not current:
+                    log.warning("No run matches %s on %s", workflow_name, branch)
+                for run in runs:
+                    if run.get("status") != "completed":
+                        log.info("Waiting for run %s (%s): %s", run["databaseId"], run.get("status"), run.get("name"))
+                next_notice = now + PROGRESS_INTERVAL
 
         # Check if all runs are completed
         all_done = all(r.get("status") == "completed" for r in runs)
         if not all_done:
-            _print_progress(runs, label_lookup, total_expected)
-            time.sleep(POLL_INTERVAL_SECONDS)
+            # Sampling shares the poll interval, even when the request times out.
+            next_poll = now + POLL_INTERVAL_SECONDS
+            if can_sample and now >= next_sample:
+                next_sample = now + PROGRESS_INTERVAL
+                try:
+                    snapshot = _get_progress_jobs(progress_run_id, label_lookup)
+                except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
+                    log.warning("Load test progress unavailable for run %s: %s", progress_run_id, exc)
+                else:
+                    now = time.time()
+                    last_sample = now - start_time, snapshot
+                    completed = sum(job.get("status") == "completed" for job in snapshot)
+                    if completed > most_completed:
+                        most_completed, last_progress, stalled = completed, now, False
+                    warn = not stalled and now - last_progress >= STALL_INTERVAL and completed < total_expected
+                    if warn:
+                        log.warning("No new job completions observed for %s", format_duration(now - last_progress))
+                        stalled = True
+                    _print_progress(snapshot, total_expected, now - start_time, details=warn)
+            time.sleep(max(0, next_poll - time.time()))
             continue
 
         # All runs completed -- collect job details
@@ -130,6 +183,10 @@ def wait_for_load_test(
     # Timeout
     duration = time.time() - start_time
     log.warning("Timeout reached after %s!", format_duration(duration))
+    if last_sample is not None:
+        sampled_at, snapshot = last_sample
+        log.warning("Last progress sample was %s ago", format_duration(duration - sampled_at))
+        _print_progress(snapshot, total_expected, sampled_at, details=True)
     runs = _get_filtered_runs(branch, pr_created_at)
     jobs, run_ids = _collect_job_results(runs, label_lookup) if runs else ([], [])
 
@@ -146,8 +203,8 @@ def wait_for_load_test(
 def _get_filtered_runs(
     branch: str,
     not_before: datetime,
-) -> list[dict]:
-    """Get workflow runs on the branch created at or after not_before."""
+) -> list[dict] | None:
+    """Get runs created at or after not_before, or None if listing failed."""
     result = run_cmd(
         [
             "gh",
@@ -164,7 +221,7 @@ def _get_filtered_runs(
     )
     if result.returncode != 0:
         log.warning("Could not list runs: %s", result.stderr.strip())
-        return []
+        return None
 
     all_runs = json.loads(result.stdout) if result.stdout.strip() else []
     filtered = []
@@ -230,20 +287,53 @@ def _collect_job_results(
     return jobs, run_ids
 
 
-def _print_progress(
-    runs: list[dict],
-    label_lookup: dict[str, str],
-    total_expected: int,
-) -> None:
-    """Print per-run progress summary."""
-    completed = sum(1 for r in runs if r.get("status") == "completed")
-    in_progress = len(runs) - completed
+def _get_progress_jobs(run_id: int, label_lookup: dict[str, str]) -> list[dict]:
+    """Read runner assignments for diagnostics only, independently of the final report."""
+    endpoint = f"repos/{CANARY_REPO}/actions/runs/{run_id}/jobs?per_page=100"
+    result = run_cmd(["gh", "api", "--paginate", "--slurp", endpoint], check=False, timeout=PROGRESS_FETCH_TIMEOUT)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or f"gh api exited with status {result.returncode}")
+    jobs = []
+    for page in json.loads(result.stdout):
+        for job in page["jobs"]:
+            name = job.get("name") if isinstance(job, dict) else None
+            key = parse_runner_type(name) if isinstance(name, str) else None
+            if key is not None:
+                job["runner_type"] = label_lookup.get(key, key)
+                jobs.append(job)
+    return jobs
+
+
+def _print_progress(jobs: list[dict], total_expected: int, elapsed: float, *, details: bool = False) -> None:
+    """Report observed states separately from jobs GitHub has not returned."""
+    counts = Counter(j.get("status") for j in jobs)
+    conclusions = Counter(j.get("conclusion") or "unknown" for j in jobs if j.get("status") == "completed")
     log.info(
-        "  %d/%d runs completed, %d in progress...",
-        completed,
-        len(runs),
-        in_progress,
+        "[%s] Jobs: %d/%d completed (%s), %d running, %d queued, %d other pending, %d unobserved",
+        format_duration(elapsed),
+        counts["completed"],
+        total_expected,
+        ", ".join(f"{key}={value}" for key, value in sorted(conclusions.items())) or "none",
+        counts["in_progress"],
+        counts["queued"],
+        len(jobs) - counts["completed"] - counts["in_progress"] - counts["queued"],
+        max(0, total_expected - len(jobs)),
     )
+    if details:
+        pending = [j for j in jobs if j.get("status") != "completed"]
+        by_type = Counter((j["runner_type"], j.get("status") or "unknown") for j in pending)
+        for (label, status), count in sorted(by_type.items()):
+            log.warning("Outstanding: %s %s=%d", label, status, count)
+        for job in pending[:20]:
+            log.warning(
+                "Job %s: %s status=%s runner=%s",
+                job.get("id"),
+                job["name"],
+                job.get("status"),
+                job.get("runner_name") or "unassigned",
+            )
+        if len(pending) > 20:
+            log.warning("... and %d more outstanding jobs", len(pending) - 20)
 
 
 def print_load_test_report(
