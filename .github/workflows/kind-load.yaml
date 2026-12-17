@@ -1,0 +1,41 @@
+name: OSDC Load Test (kind-e4be6f3236734a4ebb7aea0523135cb1)
+concurrency:
+  group: load-test-kind-e4be6f3236734a4ebb7aea0523135cb1
+  cancel-in-progress: true
+jobs:
+  load-osdc-kind-load:
+    runs-on: osdc-kind-load
+    container:
+      image: ghcr.io/actions/actions-runner:2.338.0
+    strategy:
+      fail-fast: false
+      matrix:
+        index:
+        - 1
+        - 2
+        - 3
+        - 4
+        - 5
+        - 6
+      max-parallel: 3
+    steps:
+    - name: Verify architecture
+      run: "ARCH=$(uname -m)\necho \"Architecture: $ARCH\"\nif [ \"$ARCH\" != \"x86_64\"\
+        \ ]; then\n  echo \"ERROR: Expected x86_64, got $ARCH\"\n  exit 1\nfi\n"
+    - name: Report metadata
+      run: 'echo "runner_type=osdc-kind-load"
+
+        echo "matrix_index=${{ matrix.index }}"
+
+        echo "runner_name=${{ runner.name }}"
+
+        '
+    - name: Controlled workload
+      run: sleep 480
+    timeout-minutes: 10
+'on':
+  pull_request:
+    branches:
+    - main
+permissions:
+  contents: read
